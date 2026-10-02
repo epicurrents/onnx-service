@@ -12,6 +12,12 @@ export default defineConfig({
         coverage: {
             provider: 'v8',
             reportsDirectory: 'tests/coverage',
+            /*
+             * Report on every source file, not only the ones a test happened to import. The default
+             * scores an untested module as absent rather than as zero, which flatters the total by
+             * exactly the modules most in need of a test.
+             */
+            include: ['src/**/*.ts'],
         },
     },
 })

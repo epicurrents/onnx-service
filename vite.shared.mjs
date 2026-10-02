@@ -29,7 +29,7 @@ export const abs = (p) => fileURLToPath(new URL(p, import.meta.url))
  */
 export const ALIASES = [
     { find: /^#root\//, replacement: abs('./') + '/' },
-    { find: /^#(types)\b/, replacement: abs('./src') + '/$1' },
+    { find: /^#(types|workers)\b/, replacement: abs('./src') + '/$1' },
 ]
 
 /**

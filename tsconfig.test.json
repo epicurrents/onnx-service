@@ -1,0 +1,27 @@
+{
+  /*
+   * Type-check the test suite against the real `@epicurrents/core` types.
+   *
+   * The suite stands a double in for the ONNX runtime rather than for core: a real
+   * `InferenceSession` compiles a model file and allocates WebAssembly, neither of which a test
+   * environment has, while everything the service and the workers do around it is ordinary
+   * TypeScript. The double is declared where it is used, so no mock directory's types have to be
+   * reconciled with the ones the package ships against.
+   */
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "noEmit": true,
+    "declaration": false,             /* No .d.ts files for tests. */
+    "noUnusedLocals": false,          /* A fixture may be built and not used in every case. */
+    "noUnusedParameters": false,
+    "types": ["node"],                /* Vitest's helpers are imported explicitly, not as globals. */
+    "typeRoots": ["../../node_modules/@types", "./node_modules/@types"],
+    "paths": {
+      "#*": ["src/*"],
+      "#root/*": ["./*"]
+    }
+  },
+  "include": ["./tests/**/*", "./src/**/*"],
+  "exclude": ["node_modules", "dist"]
+}
