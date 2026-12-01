@@ -128,24 +128,13 @@ export default abstract class GenericOnnxService extends GenericService implemen
         return this._progress.target ? this._progress.complete/this._progress.target : 0
     }
 
-    /**
-     * Record the progress a run has reported and tell everyone watching.
-     *
-     * Progress carries the request number of the run that produced it, because a cancelled run's
-     * last message can arrive after the run that replaced it has started: crediting it would move the
-     * new run's progress by the old run's count.
-     * @param complete - Number of samples the run has completed.
-     * @param rn - Request number of the run reporting.
-     */
-    protected _updateProgress (complete: number, rn: number) {
-        if (rn !== this._activeRunNumber) {
-            Log.debug(`Discarding progress from run #${rn}, which is no longer the active run.`, SCOPE)
-            return
+    /** Hand the current progress to every watcher of the `run` action. */
+    protected _relayProgress () {
+        for (const watcher of this._actionWatchers) {
+            if (watcher.actions.includes('run')) {
+                watcher.handler({ ...this._progress, action: 'run', update: 'progress' })
+            }
         }
-        const prevProgress = this.runProgress
-        this._progress.complete = complete
-        this._relayProgress()
-        this.dispatchPropertyChangeEvent('runProgress', this.runProgress, prevProgress)
     }
 
     /**
@@ -165,13 +154,24 @@ export default abstract class GenericOnnxService extends GenericService implemen
         this.dispatchPropertyChangeEvent('runProgress', this.runProgress, prevProgress)
     }
 
-    /** Hand the current progress to every watcher of the `run` action. */
-    protected _relayProgress () {
-        for (const watcher of this._actionWatchers) {
-            if (watcher.actions.includes('run')) {
-                watcher.handler({ ...this._progress, action: 'run', update: 'progress' })
-            }
+    /**
+     * Record the progress a run has reported and tell everyone watching.
+     *
+     * Progress carries the request number of the run that produced it, because a cancelled run's
+     * last message can arrive after the run that replaced it has started: crediting it would move the
+     * new run's progress by the old run's count.
+     * @param complete - Number of samples the run has completed.
+     * @param rn - Request number of the run reporting.
+     */
+    protected _updateProgress (complete: number, rn: number) {
+        if (rn !== this._activeRunNumber) {
+            Log.debug(`Discarding progress from run #${rn}, which is no longer the active run.`, SCOPE)
+            return
         }
+        const prevProgress = this.runProgress
+        this._progress.complete = complete
+        this._relayProgress()
+        this.dispatchPropertyChangeEvent('runProgress', this.runProgress, prevProgress)
     }
 
     async cancelRun () {
@@ -253,45 +253,6 @@ export default abstract class GenericOnnxService extends GenericService implemen
             Log.error(`Loading the ONNX model from '${path}' failed: ${e as string}`, SCOPE)
             this.modelState = 'error'
             this._notifyWaiters('load', false)
-            return false
-        }
-    }
-
-    async unloadModel (model: string) {
-        const commission = this._commissionWorker('unload-model', new Map([['model', model]]))
-        try {
-            return await commission.promise as boolean
-        } catch (e: unknown) {
-            Log.warn(`Unloading the ONNX model '${model}' failed: ${e as string}`, SCOPE)
-            return false
-        }
-    }
-
-    async setupWorker (config?: { rootPath?: string }): Promise<SetupWorkerResponse> {
-        // Default to a folder called 'onnx' beside the document. The worker has no access to
-        // window.location, so the path is resolved here and passed in the setup commission.
-        const scriptPath = window.location.pathname
-        const onnxDir = config?.rootPath || scriptPath.substring(0, scriptPath.lastIndexOf('/')) + '/onnx'
-        // Held without a trailing slash, so a caller joining a file name to it with one separator
-        // gets one. The worker adds the slash the runtime needs for its own files.
-        // Recorded before the commission, so a caller that resolves a model path against it does not
-        // have to wait for the worker to answer.
-        this._rootPath = onnxDir.replace(/\/+$/, '')
-        const commission = this._commissionWorker(
-            'setup-worker',
-            new Map([
-                ['path', onnxDir],
-            ])
-        )
-        try {
-            // `SetupWorkerResponse` is `unknown` by design, so the reply is passed on as it came.
-            const response = await commission.promise
-            // Notify possible waiters that setup is done.
-            this._notifyWaiters('init', true)
-            return response
-        } catch (e: unknown) {
-            Log.error(`Setting up the ONNX worker failed: ${e as string}`, SCOPE)
-            this._notifyWaiters('init', false)
             return false
         }
     }
@@ -409,6 +370,45 @@ export default abstract class GenericOnnxService extends GenericService implemen
         } finally {
             this._activeRunNumber = NO_ACTIVE_RUN
             this.isRunInProgress = false
+        }
+    }
+
+    async setupWorker (config?: { rootPath?: string }): Promise<SetupWorkerResponse> {
+        // Default to a folder called 'onnx' beside the document. The worker has no access to
+        // window.location, so the path is resolved here and passed in the setup commission.
+        const scriptPath = window.location.pathname
+        const onnxDir = config?.rootPath || scriptPath.substring(0, scriptPath.lastIndexOf('/')) + '/onnx'
+        // Held without a trailing slash, so a caller joining a file name to it with one separator
+        // gets one. The worker adds the slash the runtime needs for its own files.
+        // Recorded before the commission, so a caller that resolves a model path against it does not
+        // have to wait for the worker to answer.
+        this._rootPath = onnxDir.replace(/\/+$/, '')
+        const commission = this._commissionWorker(
+            'setup-worker',
+            new Map([
+                ['path', onnxDir],
+            ])
+        )
+        try {
+            // `SetupWorkerResponse` is `unknown` by design, so the reply is passed on as it came.
+            const response = await commission.promise
+            // Notify possible waiters that setup is done.
+            this._notifyWaiters('init', true)
+            return response
+        } catch (e: unknown) {
+            Log.error(`Setting up the ONNX worker failed: ${e as string}`, SCOPE)
+            this._notifyWaiters('init', false)
+            return false
+        }
+    }
+
+    async unloadModel (model: string) {
+        const commission = this._commissionWorker('unload-model', new Map([['model', model]]))
+        try {
+            return await commission.promise as boolean
+        } catch (e: unknown) {
+            Log.warn(`Unloading the ONNX model '${model}' failed: ${e as string}`, SCOPE)
+            return false
         }
     }
 }

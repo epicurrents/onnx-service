@@ -68,102 +68,6 @@ export class OnnxWorker extends BaseWorker {
     protected _run: ActiveRun | null = null
 
     /**
-     * Resolve how the loaded session's tensors are named and shaped, from the properties the
-     * commission carried and the session's own metadata where it carried none.
-     *
-     * A symbolic dimension resolves to 1, which is what a batch dimension means and a guess
-     * anywhere else; a model with one of its own therefore states its shape in the commission. A
-     * shape that resolves to nothing is refused rather than invented, because a tensor built on a
-     * guessed shape runs without error and returns an answer about something else.
-     * @param session - The session just created.
-     * @param properties - Properties the `load-model` commission carried.
-     * @returns The resolved model, or a string naming why it could not be resolved.
-     */
-    protected _resolveModel (
-        session: ort.InferenceSession,
-        name: string,
-        properties: OnnxModelProperties
-    ): LoadedModel | string {
-        const input = properties.input || session.inputNames[0]
-        const output = properties.output || session.outputNames[0]
-        if (!input) {
-            return `the model declares no input tensor and the commission named none`
-        }
-        if (!output) {
-            return `the model declares no output tensor and the commission named none`
-        }
-        let dimensions = properties.dimensions
-        if (dimensions?.length && dimensions.some(dim => !Number.isInteger(dim) || dim < 1)) {
-            // Refused here rather than left to the per-sample length check, which would report the
-            // same mismatch once per sample of every run and name the shape rather than the mistake.
-            return `the dimensions given, [${dimensions.join(', ')}], are not all positive whole numbers`
-        }
-        if (!dimensions?.length) {
-            const meta = session.inputMetadata?.find(entry => entry.name === input)
-            dimensions = meta?.isTensor
-                         ? meta.shape.map(dim => {
-                             return (typeof dim === 'number' && dim > 0) ? dim : 1
-                         })
-                         : []
-        }
-        if (!dimensions.length) {
-            return `the model declares no shape for input '${input}' and the commission gave no dimensions`
-        }
-        return { dimensions, input, name, output, session }
-    }
-
-    /**
-     * Resolve which loaded model a run should go through.
-     *
-     * A run that names none is answered by the only model loaded, so the single-model case needs no
-     * name. It is refused once several are loaded rather than answered by the one loaded last, which
-     * would make the result depend on the order the models happened to arrive in.
-     * @param name - Name the run gave, if any.
-     * @returns The model, or a string naming why none could be chosen.
-     */
-    protected _selectModel (name: string | undefined): LoadedModel | string {
-        if (name !== undefined) {
-            const named = this._models.get(name)
-            if (!named) {
-                const loaded = this._models.size
-                               ? `loaded: ${[...this._models.keys()].join(', ')}`
-                               : `no model is loaded`
-                return `No model named '${name}' is loaded (${loaded}).`
-            }
-            return named
-        }
-        if (!this._models.size) {
-            return `No model has been loaded yet.`
-        }
-        if (this._models.size > 1) {
-            return `This run named no model, and ${[...this._models.keys()].join(', ')} are all loaded.`
-        }
-        return [...this._models.values()][0]
-    }
-
-    /**
-     * Prepare one sample for the model's input tensor.
-     *
-     * The identity by default: a generic model is handed the samples as they were given. A model
-     * whose training pipeline filtered, resampled or rescaled the signal overrides this and does the
-     * same here, in the worker, because the preparation is per sample and the samples number in the
-     * thousands.
-     * @param sample - The sample as the caller gave it.
-     * @param _samplingRate - Sampling rate of the sample in Hz, or undefined when the run carried none.
-     * @param _index - Index of the sample within the run.
-     * @param _model - Name the model being run is held under, for a worker that holds models wanting different preparation.
-     * @returns The prepared sample, or a string naming why it cannot be prepared, which fails the run.
-     */
-    protected _prepareSample (
-        sample: Float32Array,
-        _samplingRate: number | undefined,
-        _index: number,
-        _model: string
-    ): Float32Array | string {
-        return sample
-    }
-
-    /**
      * Drive the run from its current sample to either its end or the next pause.
      *
      * The run commission is answered here and only here, which is why a pause leaves it open: one
@@ -279,9 +183,121 @@ export class OnnxWorker extends BaseWorker {
         return this._failure(run.msgData, `The ONNX run failed because ${reason}.`)
     }
 
+    /**
+     * Prepare one sample for the model's input tensor.
+     *
+     * The identity by default: a generic model is handed the samples as they were given. A model
+     * whose training pipeline filtered, resampled or rescaled the signal overrides this and does the
+     * same here, in the worker, because the preparation is per sample and the samples number in the
+     * thousands.
+     * @param sample - The sample as the caller gave it.
+     * @param _samplingRate - Sampling rate of the sample in Hz, or undefined when the run carried none.
+     * @param _index - Index of the sample within the run.
+     * @param _model - Name the model being run is held under, for a worker that holds models wanting different preparation.
+     * @returns The prepared sample, or a string naming why it cannot be prepared, which fails the run.
+     */
+    protected _prepareSample (
+        sample: Float32Array,
+        _samplingRate: number | undefined,
+        _index: number,
+        _model: string
+    ): Float32Array | string {
+        return sample
+    }
+
+    /**
+     * Release an inference session, reporting rather than propagating a failure to do so.
+     *
+     * A session that will not release must not stop the operation that is discarding it: the model is
+     * already out of the map either way, and the alternative to leaking its memory is refusing to
+     * load or unload anything.
+     * @param session - The session to release.
+     */
+    protected async _release (session: ort.InferenceSession) {
+        try {
+            await session.release()
+        } catch (e: unknown) {
+            Log.error(`Releasing an ONNX session failed.`, SCOPE, e as Error)
+        }
+    }
+
     /** Discard the active run, releasing the samples and results it holds. */
     protected _resetRun () {
         this._run = null
+    }
+
+    /**
+     * Resolve how the loaded session's tensors are named and shaped, from the properties the
+     * commission carried and the session's own metadata where it carried none.
+     *
+     * A symbolic dimension resolves to 1, which is what a batch dimension means and a guess
+     * anywhere else; a model with one of its own therefore states its shape in the commission. A
+     * shape that resolves to nothing is refused rather than invented, because a tensor built on a
+     * guessed shape runs without error and returns an answer about something else.
+     * @param session - The session just created.
+     * @param properties - Properties the `load-model` commission carried.
+     * @returns The resolved model, or a string naming why it could not be resolved.
+     */
+    protected _resolveModel (
+        session: ort.InferenceSession,
+        name: string,
+        properties: OnnxModelProperties
+    ): LoadedModel | string {
+        const input = properties.input || session.inputNames[0]
+        const output = properties.output || session.outputNames[0]
+        if (!input) {
+            return `the model declares no input tensor and the commission named none`
+        }
+        if (!output) {
+            return `the model declares no output tensor and the commission named none`
+        }
+        let dimensions = properties.dimensions
+        if (dimensions?.length && dimensions.some(dim => !Number.isInteger(dim) || dim < 1)) {
+            // Refused here rather than left to the per-sample length check, which would report the
+            // same mismatch once per sample of every run and name the shape rather than the mistake.
+            return `the dimensions given, [${dimensions.join(', ')}], are not all positive whole numbers`
+        }
+        if (!dimensions?.length) {
+            const meta = session.inputMetadata?.find(entry => entry.name === input)
+            dimensions = meta?.isTensor
+                         ? meta.shape.map(dim => {
+                             return (typeof dim === 'number' && dim > 0) ? dim : 1
+                         })
+                         : []
+        }
+        if (!dimensions.length) {
+            return `the model declares no shape for input '${input}' and the commission gave no dimensions`
+        }
+        return { dimensions, input, name, output, session }
+    }
+
+    /**
+     * Resolve which loaded model a run should go through.
+     *
+     * A run that names none is answered by the only model loaded, so the single-model case needs no
+     * name. It is refused once several are loaded rather than answered by the one loaded last, which
+     * would make the result depend on the order the models happened to arrive in.
+     * @param name - Name the run gave, if any.
+     * @returns The model, or a string naming why none could be chosen.
+     */
+    protected _selectModel (name: string | undefined): LoadedModel | string {
+        if (name !== undefined) {
+            const named = this._models.get(name)
+            if (!named) {
+                const loaded = this._models.size
+                               ? `loaded: ${[...this._models.keys()].join(', ')}`
+                               : `no model is loaded`
+                return `No model named '${name}' is loaded (${loaded}).`
+            }
+            return named
+        }
+        if (!this._models.size) {
+            return `No model has been loaded yet.`
+        }
+        if (this._models.size > 1) {
+            return `This run named no model, and ${[...this._models.keys()].join(', ')} are all loaded.`
+        }
+        return [...this._models.values()][0]
     }
 
     /**
@@ -363,43 +379,6 @@ export class OnnxWorker extends BaseWorker {
             SCOPE
         )
         return this._success(msgData, { result: true, models: [...this._models.keys()] })
-    }
-
-    /**
-     * Release a loaded model and forget it.
-     * @param msgData - Data property from the message to the worker.
-     */
-    async unloadModel (msgData: WorkerMessage['data']) {
-        const data = this._validate(msgData as WorkerMessage['data'] & { model: string }, { model: 'String' })
-        if (!data) {
-            return false
-        }
-        const model = this._models.get(data.model)
-        if (!model) {
-            return this._failure(msgData, `No model named '${data.model}' is loaded.`)
-        }
-        if (this._run?.model.name === data.model) {
-            return this._failure(msgData, `Cannot unload model '${data.model}' while it has a run in progress.`)
-        }
-        this._models.delete(data.model)
-        await this._release(model.session)
-        return this._success(msgData, { result: true, models: [...this._models.keys()] })
-    }
-
-    /**
-     * Release an inference session, reporting rather than propagating a failure to do so.
-     *
-     * A session that will not release must not stop the operation that is discarding it: the model is
-     * already out of the map either way, and the alternative to leaking its memory is refusing to
-     * load or unload anything.
-     * @param session - The session to release.
-     */
-    protected async _release (session: ort.InferenceSession) {
-        try {
-            await session.release()
-        } catch (e: unknown) {
-            Log.error(`Releasing an ONNX session failed.`, SCOPE, e as Error)
-        }
     }
 
     /**
@@ -537,6 +516,27 @@ export class OnnxWorker extends BaseWorker {
         const result = this._success(msgData)
         this._close()
         return result
+    }
+
+    /**
+     * Release a loaded model and forget it.
+     * @param msgData - Data property from the message to the worker.
+     */
+    async unloadModel (msgData: WorkerMessage['data']) {
+        const data = this._validate(msgData as WorkerMessage['data'] & { model: string }, { model: 'String' })
+        if (!data) {
+            return false
+        }
+        const model = this._models.get(data.model)
+        if (!model) {
+            return this._failure(msgData, `No model named '${data.model}' is loaded.`)
+        }
+        if (this._run?.model.name === data.model) {
+            return this._failure(msgData, `Cannot unload model '${data.model}' while it has a run in progress.`)
+        }
+        this._models.delete(data.model)
+        await this._release(model.session)
+        return this._success(msgData, { result: true, models: [...this._models.keys()] })
     }
 
     /**
